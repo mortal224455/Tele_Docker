@@ -10,6 +10,8 @@ services:
     environment:
       HOST_PROC: /host/proc
       HOST_ROOT: /host
+      IP_STATE_FILE: /data/last_ip.txt
     volumes:
+      - ./data:/data          # 마지막 외부 IP 저장 (재시작해도 유지)
       - /proc:/host/proc:ro   # 호스트 CPU/RAM/프로세스 정보
       - /:/host:ro            # 호스트 디스크 사용량

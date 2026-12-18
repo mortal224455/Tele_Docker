@@ -1,6 +1,7 @@
 import os
 import time
 import socket
+import asyncio
 import logging
 import datetime
 import functools
@@ -30,6 +31,9 @@ ALERT_CPU = float(os.getenv("ALERT_CPU", "90"))
 ALERT_RAM = float(os.getenv("ALERT_RAM", "90"))
 ALERT_INTERVAL = int(os.getenv("ALERT_INTERVAL", "60"))  # 초
 ALERT_COOLDOWN = int(os.getenv("ALERT_COOLDOWN", "900"))  # 같은 알림 재전송 간격(초)
+
+IP_CHECK_INTERVAL = int(os.getenv("IP_CHECK_INTERVAL", "300"))  # 외부 IP 확인 주기(초)
+IP_STATE_FILE = os.getenv("IP_STATE_FILE", "/data/last_ip.txt")  # 마지막 IP 저장 위치
 
 _last_alert: dict[str, float] = {}
 
@@ -213,6 +217,53 @@ async def alert_job(ctx: ContextTypes.DEFAULT_TYPE):
                 await ctx.bot.send_message(uid, f"⚠️ {label} 사용률 {val:.0f}% (임계값 {limit:.0f}%)")
 
 
+def load_last_ip() -> str | None:
+    try:
+        with open(IP_STATE_FILE) as f:
+            return f.read().strip() or None
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        log.warning("IP 상태 파일 읽기 실패: %s", e)
+        return None
+
+
+def save_last_ip(ip: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(IP_STATE_FILE) or ".", exist_ok=True)
+        with open(IP_STATE_FILE, "w") as f:
+            f.write(ip)
+    except OSError as e:
+        log.warning("IP 상태 파일 저장 실패: %s", e)
+
+
+async def ip_watch_job(ctx: ContextTypes.DEFAULT_TYPE):
+    # urllib 은 블로킹이라 별도 스레드에서 실행
+    ip = await asyncio.to_thread(get_external_ip)
+    if ip is None:
+        return  # 조회 실패는 변경으로 보지 않음
+    last = load_last_ip()
+    if last == ip:
+        return
+    if last is None:
+        log.info("외부 IP 최초 기록: %s", ip)
+        save_last_ip(ip)
+        return
+    sent = False
+    for uid in ALLOWED:
+        try:
+            await ctx.bot.send_message(
+                uid,
+                f"🔄 외부 IP가 변경되었습니다\n이전: {last}\n현재: {ip}\n"
+                f"({datetime.datetime.now():%Y-%m-%d %H:%M})",
+            )
+            sent = True
+        except Exception as e:
+            log.warning("IP 변경 알림 전송 실패 %s: %s", uid, e)
+    if sent:
+        save_last_ip(ip)  # 전송에 실패하면 저장하지 않아 다음 주기에 재시도
+
+
 def main():
     if not ALLOWED:
         log.warning("ALLOWED_USER_IDS 가 비어 있음 - 모든 요청이 거부됩니다")
@@ -228,6 +279,7 @@ def main():
     app.add_handler(CommandHandler("top", simple(top_text, md=True)))
     if ALLOWED and app.job_queue:
         app.job_queue.run_repeating(alert_job, interval=ALERT_INTERVAL, first=10)
+        app.job_queue.run_repeating(ip_watch_job, interval=IP_CHECK_INTERVAL, first=15)
     app.run_polling()
 
 
