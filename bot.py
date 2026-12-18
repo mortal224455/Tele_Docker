@@ -1,10 +1,13 @@
 import os
+import ssl
+import json
 import time
 import socket
 import asyncio
 import logging
 import datetime
 import functools
+import urllib.error
 import urllib.request
 
 import psutil
@@ -34,6 +37,24 @@ ALERT_COOLDOWN = int(os.getenv("ALERT_COOLDOWN", "900"))  # 같은 알림 재전
 
 IP_CHECK_INTERVAL = int(os.getenv("IP_CHECK_INTERVAL", "300"))  # 외부 IP 확인 주기(초)
 IP_STATE_FILE = os.getenv("IP_STATE_FILE", "/data/last_ip.txt")  # 마지막 IP 저장 위치
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.getenv(name, str(default)))))
+    except ValueError:
+        return default
+
+
+# Gotify 알림 (GOTIFY_URL 과 GOTIFY_TOKEN 이 둘 다 있으면 활성화)
+GOTIFY_URL = os.getenv("GOTIFY_URL", "").strip().rstrip("/")
+if GOTIFY_URL and not GOTIFY_URL.startswith(("http://", "https://")):
+    GOTIFY_URL = "http://" + GOTIFY_URL
+GOTIFY_TOKEN = os.getenv("GOTIFY_TOKEN", "").strip()  # Gotify 의 '앱' 토큰
+GOTIFY_PRIORITY = _env_int("GOTIFY_PRIORITY", 5, 0, 10)
+GOTIFY_VERIFY_TLS = os.getenv("GOTIFY_VERIFY_TLS", "true").strip().lower() not in (
+    "0", "false", "no", "off",
+)
+GOTIFY_ENABLED = bool(GOTIFY_URL and GOTIFY_TOKEN)
 
 _last_alert: dict[str, float] = {}
 
@@ -185,7 +206,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "시스템 모니터 봇\n\n"
         "/status - 전체 요약\n/cpu\n/ram\n/disk\n/net\n/top - 상위 프로세스\n"
-        "/uptime - 가동시간\n/ip - 외부/내부 IP"
+        "/uptime - 가동시간\n/ip - 외부/내부 IP\n/gotifytest - Gotify 연결 테스트"
     )
 
 
@@ -205,6 +226,80 @@ def simple(fn, md: bool = False):
     return handler
 
 
+def gotify_send(title: str, message: str, priority: int | None = None) -> bool:
+    """Gotify 서버로 메시지 전송 (블로킹). 토큰은 URL 이 아니라 헤더로 보내 로그에 남지 않게 함."""
+    if not GOTIFY_ENABLED:
+        return False
+    body = json.dumps(
+        {
+            "title": title,
+            "message": message,
+            "priority": GOTIFY_PRIORITY if priority is None else priority,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{GOTIFY_URL}/message",
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "X-Gotify-Key": GOTIFY_TOKEN},
+    )
+    context = None
+    if GOTIFY_URL.startswith("https://") and not GOTIFY_VERIFY_TLS:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(req, timeout=10, context=context) as r:
+            return 200 <= r.status < 300
+    except urllib.error.HTTPError as e:
+        hint = " (앱 토큰 확인)" if e.code in (401, 403) else ""
+        log.warning("Gotify 전송 실패: HTTP %s%s", e.code, hint)
+    except Exception as e:
+        log.warning("Gotify 전송 실패: %s", e)
+    return False
+
+
+async def notify(bot, title: str, text: str, telegram: bool = True) -> dict:
+    """텔레그램(허용 사용자 전체)과 Gotify 로 알림 전송.
+
+    채널별 결과를 돌려준다: True=성공, False=실패, None=사용 안 함.
+    한 채널이 실패해도 다른 채널은 그대로 전송한다.
+    """
+    tg_ok = None
+    if telegram and ALLOWED:
+        tg_ok = False
+        for uid in ALLOWED:
+            try:
+                await bot.send_message(uid, f"{title}\n{text}")
+                tg_ok = True
+            except Exception as e:
+                log.warning("텔레그램 알림 전송 실패 %s: %s", uid, e)
+    gotify_ok = None
+    if GOTIFY_ENABLED:
+        # urllib 은 블로킹이라 별도 스레드에서 실행
+        gotify_ok = await asyncio.to_thread(gotify_send, title, text)
+    return {"telegram": tg_ok, "gotify": gotify_ok}
+
+
+def delivered(result: dict) -> bool:
+    return any(v for v in result.values() if v)
+
+
+@authorized
+async def gotifytest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not GOTIFY_ENABLED:
+        await update.message.reply_text(
+            "Gotify 가 설정되어 있지 않습니다.\n.env 에 GOTIFY_URL, GOTIFY_TOKEN 을 넣고 재시작하세요."
+        )
+        return
+    res = await notify(
+        ctx.bot, "🔔 테스트 알림", f"{socket.gethostname()} 에서 보낸 테스트입니다.", telegram=False
+    )
+    await update.message.reply_text(
+        "Gotify 테스트 전송 " + ("성공 ✅" if res["gotify"] else "실패 ❌ (서버 로그 확인)")
+    )
+
+
 async def alert_job(ctx: ContextTypes.DEFAULT_TYPE):
     cpu = psutil.cpu_percent(interval=1)
     ram = psutil.virtual_memory().percent
@@ -213,8 +308,11 @@ async def alert_job(ctx: ContextTypes.DEFAULT_TYPE):
     for key, val, limit, label in checks:
         if val >= limit and now - _last_alert.get(key, 0) > ALERT_COOLDOWN:
             _last_alert[key] = now
-            for uid in ALLOWED:
-                await ctx.bot.send_message(uid, f"⚠️ {label} 사용률 {val:.0f}% (임계값 {limit:.0f}%)")
+            await notify(
+                ctx.bot,
+                f"⚠️ {label} 사용률 경고",
+                f"{val:.0f}% (임계값 {limit:.0f}%)\n호스트: {socket.gethostname()}",
+            )
 
 
 def load_last_ip() -> str | None:
@@ -249,24 +347,21 @@ async def ip_watch_job(ctx: ContextTypes.DEFAULT_TYPE):
         log.info("외부 IP 최초 기록: %s", ip)
         save_last_ip(ip)
         return
-    sent = False
-    for uid in ALLOWED:
-        try:
-            await ctx.bot.send_message(
-                uid,
-                f"🔄 외부 IP가 변경되었습니다\n이전: {last}\n현재: {ip}\n"
-                f"({datetime.datetime.now():%Y-%m-%d %H:%M})",
-            )
-            sent = True
-        except Exception as e:
-            log.warning("IP 변경 알림 전송 실패 %s: %s", uid, e)
-    if sent:
-        save_last_ip(ip)  # 전송에 실패하면 저장하지 않아 다음 주기에 재시도
+    res = await notify(
+        ctx.bot,
+        "🔄 외부 IP가 변경되었습니다",
+        f"이전: {last}\n현재: {ip}\n({datetime.datetime.now():%Y-%m-%d %H:%M})",
+    )
+    if delivered(res):
+        save_last_ip(ip)  # 모든 채널이 실패하면 저장하지 않아 다음 주기에 재시도
 
 
 def main():
     if not ALLOWED:
         log.warning("ALLOWED_USER_IDS 가 비어 있음 - 모든 요청이 거부됩니다")
+    if bool(GOTIFY_URL) != bool(GOTIFY_TOKEN):
+        log.warning("GOTIFY_URL 과 GOTIFY_TOKEN 을 둘 다 설정해야 Gotify 가 켜집니다")
+    log.info("Gotify 알림: %s", f"사용 ({GOTIFY_URL})" if GOTIFY_ENABLED else "미설정")
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("status", status))
@@ -277,7 +372,8 @@ def main():
     app.add_handler(CommandHandler("uptime", simple(uptime_text)))
     app.add_handler(CommandHandler("ip", simple(ip_text)))
     app.add_handler(CommandHandler("top", simple(top_text, md=True)))
-    if ALLOWED and app.job_queue:
+    app.add_handler(CommandHandler("gotifytest", gotifytest))
+    if (ALLOWED or GOTIFY_ENABLED) and app.job_queue:
         app.job_queue.run_repeating(alert_job, interval=ALERT_INTERVAL, first=10)
         app.job_queue.run_repeating(ip_watch_job, interval=IP_CHECK_INTERVAL, first=15)
     app.run_polling()

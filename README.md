@@ -18,10 +18,25 @@
 | /top | CPU/RAM 상위 프로세스 |
 | /uptime | 호스트·봇 가동시간 |
 | /ip | 외부 IP + 내부 IP |
+| /gotifytest | Gotify 연결 테스트 (Gotify로만 테스트 메시지 전송) |
 
 임계값(기본 90%)을 넘으면 자동 알림이 옵니다.
 
 외부 IP가 바뀌면 이전/현재 IP를 알려줍니다. `IP_CHECK_INTERVAL`(기본 300초)마다 확인하고, 마지막 IP는 `./data/last_ip.txt`에 저장되어 재시작 후에도 변경을 감지합니다. 첫 실행 때는 알림 없이 현재 IP만 기록합니다.
+
+## Gotify 알림
+
+자원 사용률 경고와 외부 IP 변경 알림을 텔레그램과 함께 [Gotify](https://gotify.net)로도 보냅니다.
+
+1. Gotify 웹에서 **APPS → CREATE APPLICATION** 으로 앱을 만들고 토큰을 복사 (클라이언트 토큰이 아니라 앱 토큰)
+2. `.env` 에 `GOTIFY_URL`(예: `http://192.168.0.10:8080`)과 `GOTIFY_TOKEN` 입력
+3. `docker compose up -d` 로 재시작 후 텔레그램에서 `/gotifytest` 로 확인
+
+- 두 값이 모두 있어야 켜지고, 비워 두면 기존처럼 텔레그램만 사용합니다.
+- 한쪽 채널이 실패해도 다른 쪽은 그대로 전송됩니다.
+- 토큰은 URL이 아니라 `X-Gotify-Key` 헤더로 전송합니다.
+- `ALLOWED_USER_IDS` 를 비워 두어도 Gotify 만으로 알림을 받을 수 있습니다. (명령어는 허용된 사용자만 사용 가능)
+- 컨테이너가 `network_mode: host` 이므로 Gotify 가 같은 서버의 다른 컨테이너여도 `localhost:<공개 포트>` 로 접속할 수 있습니다.
 
 ## 자원 공유 방식
 
