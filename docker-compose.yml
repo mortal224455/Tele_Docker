@@ -1,0 +1,15 @@
+services:
+  tgbot:
+    build: .
+    container_name: tg-sysbot
+    restart: unless-stopped
+    env_file: .env
+    # 호스트 자원 공유: 프로세스/네트워크 네임스페이스를 호스트와 공유
+    pid: host
+    network_mode: host
+    environment:
+      HOST_PROC: /host/proc
+      HOST_ROOT: /host
+    volumes:
+      - /proc:/host/proc:ro   # 호스트 CPU/RAM/프로세스 정보
+      - /:/host:ro            # 호스트 디스크 사용량
