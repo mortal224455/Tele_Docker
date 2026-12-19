@@ -51,6 +51,7 @@ if GOTIFY_URL and not GOTIFY_URL.startswith(("http://", "https://")):
     GOTIFY_URL = "http://" + GOTIFY_URL
 GOTIFY_TOKEN = os.getenv("GOTIFY_TOKEN", "").strip()  # Gotify 의 '앱' 토큰
 GOTIFY_PRIORITY = _env_int("GOTIFY_PRIORITY", 5, 0, 10)
+GOTIFY_ALERT_PRIORITY = _env_int("GOTIFY_ALERT_PRIORITY", 8, 0, 10)  # 자원 경고용
 GOTIFY_VERIFY_TLS = os.getenv("GOTIFY_VERIFY_TLS", "true").strip().lower() not in (
     "0", "false", "no", "off",
 )
@@ -259,7 +260,9 @@ def gotify_send(title: str, message: str, priority: int | None = None) -> bool:
     return False
 
 
-async def notify(bot, title: str, text: str, telegram: bool = True) -> dict:
+async def notify(
+    bot, title: str, text: str, telegram: bool = True, priority: int | None = None
+) -> dict:
     """텔레그램(허용 사용자 전체)과 Gotify 로 알림 전송.
 
     채널별 결과를 돌려준다: True=성공, False=실패, None=사용 안 함.
@@ -277,7 +280,7 @@ async def notify(bot, title: str, text: str, telegram: bool = True) -> dict:
     gotify_ok = None
     if GOTIFY_ENABLED:
         # urllib 은 블로킹이라 별도 스레드에서 실행
-        gotify_ok = await asyncio.to_thread(gotify_send, title, text)
+        gotify_ok = await asyncio.to_thread(gotify_send, title, text, priority)
     return {"telegram": tg_ok, "gotify": gotify_ok}
 
 
@@ -301,18 +304,21 @@ async def gotifytest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def alert_job(ctx: ContextTypes.DEFAULT_TYPE):
-    cpu = psutil.cpu_percent(interval=1)
+    # cpu_percent(interval=1) 은 1초 블로킹이라 별도 스레드에서 실행
+    cpu = await asyncio.to_thread(psutil.cpu_percent, 1)
     ram = psutil.virtual_memory().percent
     now = time.time()
     checks = [("cpu", cpu, ALERT_CPU, "CPU"), ("ram", ram, ALERT_RAM, "RAM")]
     for key, val, limit, label in checks:
         if val >= limit and now - _last_alert.get(key, 0) > ALERT_COOLDOWN:
-            _last_alert[key] = now
-            await notify(
+            res = await notify(
                 ctx.bot,
                 f"⚠️ {label} 사용률 경고",
                 f"{val:.0f}% (임계값 {limit:.0f}%)\n호스트: {socket.gethostname()}",
+                priority=GOTIFY_ALERT_PRIORITY,
             )
+            if delivered(res):
+                _last_alert[key] = now  # 전부 실패하면 다음 주기에 재시도
 
 
 def load_last_ip() -> str | None:
