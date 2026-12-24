@@ -11,7 +11,8 @@ services:
       HOST_PROC: /host/proc
       HOST_ROOT: /host
       IP_STATE_FILE: /data/last_ip.txt
+      SETTINGS_FILE: /data/settings.json   # 설정 웹페이지에서 저장한 값
     volumes:
-      - ./data:/data          # 마지막 외부 IP 저장 (재시작해도 유지)
+      - ./data:/data          # 마지막 외부 IP, 웹 설정 저장 (재시작해도 유지)
       - /proc:/host/proc:ro   # 호스트 CPU/RAM/프로세스 정보
       - /:/host:ro            # 호스트 디스크 사용량

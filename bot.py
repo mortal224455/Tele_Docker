@@ -12,6 +12,8 @@ import urllib.request
 
 import psutil
 
+from settings import Settings
+
 BOT_START = time.time()
 
 # 호스트의 /proc 를 마운트해서 읽도록 설정 (컨테이너 격리 우회, 반드시 psutil 사용 전에 설정)
@@ -30,34 +32,30 @@ TOKEN = os.environ["BOT_TOKEN"]
 ALLOWED = {
     int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x
 }
-ALERT_CPU = float(os.getenv("ALERT_CPU", "90"))
-ALERT_RAM = float(os.getenv("ALERT_RAM", "90"))
-ALERT_INTERVAL = int(os.getenv("ALERT_INTERVAL", "60"))  # 초
-ALERT_COOLDOWN = int(os.getenv("ALERT_COOLDOWN", "900"))  # 같은 알림 재전송 간격(초)
-
-IP_CHECK_INTERVAL = int(os.getenv("IP_CHECK_INTERVAL", "300"))  # 외부 IP 확인 주기(초)
 IP_STATE_FILE = os.getenv("IP_STATE_FILE", "/data/last_ip.txt")  # 마지막 IP 저장 위치
 
-def _env_int(name: str, default: int, lo: int, hi: int) -> int:
-    try:
-        return max(lo, min(hi, int(os.getenv(name, str(default)))))
-    except ValueError:
-        return default
+# 웹에서 바꿀 수 있는 설정 (경고 기준/주기, IP 감시 주기, Gotify). 우선순위: 웹 저장값 > .env > 기본값
+cfg = Settings()
 
+# 웹 설정 페이지 (WEB_PASSWORD 가 있어야 켜짐)
+WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
+WEB_PORT = int(os.getenv("WEB_PORT", "8765") or "8765")
+WEB_USER = os.getenv("WEB_USER", "admin")
+WEB_PASSWORD = os.getenv("WEB_PASSWORD", "")
 
-# Gotify 알림 (GOTIFY_URL 과 GOTIFY_TOKEN 이 둘 다 있으면 활성화)
-GOTIFY_URL = os.getenv("GOTIFY_URL", "").strip().rstrip("/")
-if GOTIFY_URL and not GOTIFY_URL.startswith(("http://", "https://")):
-    GOTIFY_URL = "http://" + GOTIFY_URL
-GOTIFY_TOKEN = os.getenv("GOTIFY_TOKEN", "").strip()  # Gotify 의 '앱' 토큰
-GOTIFY_PRIORITY = _env_int("GOTIFY_PRIORITY", 5, 0, 10)
-GOTIFY_ALERT_PRIORITY = _env_int("GOTIFY_ALERT_PRIORITY", 8, 0, 10)  # 자원 경고용
-GOTIFY_VERIFY_TLS = os.getenv("GOTIFY_VERIFY_TLS", "true").strip().lower() not in (
-    "0", "false", "no", "off",
-)
-GOTIFY_ENABLED = bool(GOTIFY_URL and GOTIFY_TOKEN)
+TICK = 5  # 초. 작업 스케줄러가 이 간격으로 깨어나 설정된 주기가 지났는지 확인 (주기 변경을 즉시 반영)
 
 _last_alert: dict[str, float] = {}
+_last_run: dict[str, float] = {}
+
+
+def due(key: str, interval: float) -> bool:
+    """마지막 실행 후 interval 초가 지났으면 True (그리고 지금을 기록)."""
+    now = time.time()
+    if now - _last_run.get(key, 0) < interval:
+        return False
+    _last_run[key] = now
+    return True
 
 
 def gb(n: float) -> str:
@@ -229,23 +227,24 @@ def simple(fn, md: bool = False):
 
 def gotify_send(title: str, message: str, priority: int | None = None) -> bool:
     """Gotify 서버로 메시지 전송 (블로킹). 토큰은 URL 이 아니라 헤더로 보내 로그에 남지 않게 함."""
-    if not GOTIFY_ENABLED:
+    if not cfg.gotify_enabled:
         return False
+    gurl, gtoken = cfg.gotify_url, cfg.gotify_token
     body = json.dumps(
         {
             "title": title,
             "message": message,
-            "priority": GOTIFY_PRIORITY if priority is None else priority,
+            "priority": cfg.gotify_priority if priority is None else priority,
         }
     ).encode("utf-8")
     req = urllib.request.Request(
-        f"{GOTIFY_URL}/message",
+        f"{gurl}/message",
         data=body,
         method="POST",
-        headers={"Content-Type": "application/json", "X-Gotify-Key": GOTIFY_TOKEN},
+        headers={"Content-Type": "application/json", "X-Gotify-Key": gtoken},
     )
     context = None
-    if GOTIFY_URL.startswith("https://") and not GOTIFY_VERIFY_TLS:
+    if gurl.startswith("https://") and not cfg.gotify_verify_tls:
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
@@ -278,7 +277,7 @@ async def notify(
             except Exception as e:
                 log.warning("텔레그램 알림 전송 실패 %s: %s", uid, e)
     gotify_ok = None
-    if GOTIFY_ENABLED:
+    if cfg.gotify_enabled:
         # urllib 은 블로킹이라 별도 스레드에서 실행
         gotify_ok = await asyncio.to_thread(gotify_send, title, text, priority)
     return {"telegram": tg_ok, "gotify": gotify_ok}
@@ -290,9 +289,9 @@ def delivered(result: dict) -> bool:
 
 @authorized
 async def gotifytest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not GOTIFY_ENABLED:
+    if not cfg.gotify_enabled:
         await update.message.reply_text(
-            "Gotify 가 설정되어 있지 않습니다.\n.env 에 GOTIFY_URL, GOTIFY_TOKEN 을 넣고 재시작하세요."
+            "Gotify 가 설정되어 있지 않습니다.\n설정 웹페이지(또는 .env 의 GOTIFY_URL, GOTIFY_TOKEN)에서 입력하세요."
         )
         return
     res = await notify(
@@ -304,18 +303,20 @@ async def gotifytest(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def alert_job(ctx: ContextTypes.DEFAULT_TYPE):
+    if not (ALLOWED or cfg.gotify_enabled) or not due("alert", cfg.alert_interval):
+        return
     # cpu_percent(interval=1) 은 1초 블로킹이라 별도 스레드에서 실행
     cpu = await asyncio.to_thread(psutil.cpu_percent, 1)
     ram = psutil.virtual_memory().percent
     now = time.time()
-    checks = [("cpu", cpu, ALERT_CPU, "CPU"), ("ram", ram, ALERT_RAM, "RAM")]
+    checks = [("cpu", cpu, cfg.alert_cpu, "CPU"), ("ram", ram, cfg.alert_ram, "RAM")]
     for key, val, limit, label in checks:
-        if val >= limit and now - _last_alert.get(key, 0) > ALERT_COOLDOWN:
+        if val >= limit and now - _last_alert.get(key, 0) > cfg.alert_cooldown:
             res = await notify(
                 ctx.bot,
                 f"⚠️ {label} 사용률 경고",
                 f"{val:.0f}% (임계값 {limit:.0f}%)\n호스트: {socket.gethostname()}",
-                priority=GOTIFY_ALERT_PRIORITY,
+                priority=cfg.gotify_alert_priority,
             )
             if delivered(res):
                 _last_alert[key] = now  # 전부 실패하면 다음 주기에 재시도
@@ -342,6 +343,8 @@ def save_last_ip(ip: str) -> None:
 
 
 async def ip_watch_job(ctx: ContextTypes.DEFAULT_TYPE):
+    if not (ALLOWED or cfg.gotify_enabled) or not due("ip", cfg.ip_check_interval):
+        return
     # urllib 은 블로킹이라 별도 스레드에서 실행
     ip = await asyncio.to_thread(get_external_ip)
     if ip is None:
@@ -362,12 +365,40 @@ async def ip_watch_job(ctx: ContextTypes.DEFAULT_TYPE):
         save_last_ip(ip)  # 모든 채널이 실패하면 저장하지 않아 다음 주기에 재시도
 
 
+def web_status() -> dict:
+    return {
+        "CPU": f"{psutil.cpu_percent(None):.0f}%",
+        "RAM": f"{psutil.virtual_memory().percent:.0f}%",
+        "Disk": f"{psutil.disk_usage(HOST_ROOT).percent:.0f}%",
+    }
+
+
+def start_web() -> None:
+    if not WEB_PASSWORD:
+        log.info("설정 웹페이지: 꺼짐 (.env 에 WEB_PASSWORD 를 넣으면 켜집니다)")
+        return
+    from webui import serve
+
+    try:
+        serve(
+            cfg, WEB_HOST, WEB_PORT, WEB_USER, WEB_PASSWORD,
+            status_fn=web_status,
+            gotify_test_fn=lambda: gotify_send(
+                "🔔 테스트 알림", f"{socket.gethostname()} 설정 페이지에서 보낸 테스트입니다."
+            ),
+        )
+        log.info("설정 웹페이지: http://%s:%s (사용자 %s)", WEB_HOST, WEB_PORT, WEB_USER)
+    except OSError as e:
+        log.error("설정 웹페이지를 시작하지 못했습니다 (%s:%s): %s", WEB_HOST, WEB_PORT, e)
+
+
 def main():
     if not ALLOWED:
         log.warning("ALLOWED_USER_IDS 가 비어 있음 - 모든 요청이 거부됩니다")
-    if bool(GOTIFY_URL) != bool(GOTIFY_TOKEN):
-        log.warning("GOTIFY_URL 과 GOTIFY_TOKEN 을 둘 다 설정해야 Gotify 가 켜집니다")
-    log.info("Gotify 알림: %s", f"사용 ({GOTIFY_URL})" if GOTIFY_ENABLED else "미설정")
+    if bool(cfg.gotify_url) != bool(cfg.gotify_token):
+        log.warning("Gotify 서버 주소와 앱 토큰을 둘 다 설정해야 Gotify 가 켜집니다")
+    log.info("Gotify 알림: %s", f"사용 ({cfg.gotify_url})" if cfg.gotify_enabled else "미설정")
+    start_web()
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("status", status))
@@ -379,9 +410,10 @@ def main():
     app.add_handler(CommandHandler("ip", simple(ip_text)))
     app.add_handler(CommandHandler("top", simple(top_text, md=True)))
     app.add_handler(CommandHandler("gotifytest", gotifytest))
-    if (ALLOWED or GOTIFY_ENABLED) and app.job_queue:
-        app.job_queue.run_repeating(alert_job, interval=ALERT_INTERVAL, first=10)
-        app.job_queue.run_repeating(ip_watch_job, interval=IP_CHECK_INTERVAL, first=15)
+    if app.job_queue:
+        # 주기는 설정(웹에서 변경 가능)을 따르고, 두 작업 모두 TICK 마다 깨어나 지났는지 확인한다
+        app.job_queue.run_repeating(alert_job, interval=TICK, first=10)
+        app.job_queue.run_repeating(ip_watch_job, interval=TICK, first=15)
     app.run_polling()
 
 
